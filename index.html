@@ -32,7 +32,8 @@
         font-family: "Archivo", system-ui, -apple-system, "Segoe UI", sans-serif;
         overflow: hidden;
       }
-      button, input { font: inherit; }
+      button, input { font: inherit; touch-action: manipulation; }
+      body { overscroll-behavior: none; }
       button { cursor: pointer; }
       .screen { position: fixed; inset: 0; display: none; }
       .screen.active { display: block; }
@@ -48,15 +49,20 @@
         position: absolute; left: 50%; top: 38%; bottom: -12%;
         width: min(680px, 96vw); transform: translateX(-50%);
         clip-path: polygon(43% 0, 57% 0, 100% 100%, 0 100%);
-        background:
-          repeating-linear-gradient(180deg, transparent 0 52px, rgba(255,255,255,.6) 52px 92px) center / 7px 92px repeat-y,
-          linear-gradient(90deg, #e63946 0 4%, #f4f6fb 4% 6%, #39415a 6% 94%, #f4f6fb 94% 96%, #e63946 96% 100%);
-        animation: roadmove 0.32s linear infinite;
+        background: linear-gradient(90deg, #e63946 0 4%, #f4f6fb 4% 6%, #39415a 6% 94%, #f4f6fb 94% 96%, #e63946 96% 100%);
       }
-      @keyframes roadmove { from { background-position: center 0, 0 0; } to { background-position: center 92px, 0 0; } }
+      /* faixa central animada por transform (GPU), sem repintar o fundo todo quadro */
+      .menu-road::before {
+        content: ""; position: absolute; left: 50%; top: -92px;
+        width: 7px; height: calc(100% + 92px);
+        background: repeating-linear-gradient(180deg, transparent 0 52px, rgba(255,255,255,.6) 52px 92px);
+        animation: roadmove 0.32s linear infinite;
+        will-change: transform;
+      }
+      @keyframes roadmove { from { transform: translateX(-50%) translateY(0); } to { transform: translateX(-50%) translateY(92px); } }
       .menu-shade { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(12,19,34,.86), rgba(12,19,34,.7) 40%, rgba(12,19,34,.94)); }
       @media (prefers-reduced-motion: reduce) {
-        .menu-road { animation: none; }
+        .menu-road::before { animation: none; }
       }
 
       .checker { height: 14px; background: repeating-conic-gradient(#f4f6fb 0 25%, #101623 0 50%) 0 0 / 28px 28px; border-radius: 3px; }
@@ -185,7 +191,7 @@
         position: relative; height: 16px; border-radius: 999px;
         background: rgba(12,19,34,.85); border: 2px solid var(--line);
       }
-      .progress .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; background: rgba(255,210,63,.35); width: 0; }
+      .progress .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; background: rgba(255,210,63,.35); width: 100%; transform: scaleX(0); transform-origin: left center; }
       .progress .pdot {
         position: absolute; top: 50%; width: 14px; height: 14px; border-radius: 50%;
         transform: translate(-50%, -50%); border: 2px solid rgba(255,255,255,.85);
@@ -213,7 +219,7 @@
         position: absolute; left: 0; right: 0; z-index: 6;
         bottom: calc(12px + var(--bottom-pad));
         display: none; justify-content: space-between; padding: 0 14px;
-        pointer-events: none;
+        pointer-events: none; touch-action: none; user-select: none; -webkit-user-select: none;
       }
       body.touch .touch-controls { display: flex; }
       @media (max-width: 820px) { .touch-controls { display: flex; } }
@@ -456,6 +462,22 @@
     ];
     var BOT_NAMES = ['Turbo Zé', 'Ligeirinha', 'Faísca', 'Borracha', 'Nitro Nina', 'Relâmpago', 'Curva Loka', 'Pneu Furado'];
 
+    /* Qualidade adaptativa: se o aparelho não segura o ritmo, o jogo
+       baixa resolução/distância de desenho sozinho em vez de travar. */
+    var QUALITY_LEVELS = [
+      { dprCap: 1.35, drawDist: 280, particleCap: 110 },
+      { dprCap: 1.15, drawDist: 235, particleCap: 75 },
+      { dprCap: 1, drawDist: 195, particleCap: 45 }
+    ];
+    var QUALITY = { level: 0, dprCap: 1.35, drawDist: 280, particleCap: 110 };
+    if ((navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4) ||
+        (navigator.deviceMemory && navigator.deviceMemory <= 3)) {
+      QUALITY.level = 1;
+      QUALITY.dprCap = QUALITY_LEVELS[1].dprCap;
+      QUALITY.drawDist = QUALITY_LEVELS[1].drawDist;
+      QUALITY.particleCap = QUALITY_LEVELS[1].particleCap;
+    }
+
     /* ================================================================
        MQTT mínimo sobre WebSocket (broker público, sem cadastro) —
        mesma abordagem do espaço ludo-online.
@@ -466,8 +488,10 @@
       'wss://mqtt.eclipseprojects.io:443/mqtt',
       'wss://test.mosquitto.org:8081/mqtt'
     ];
+    var TEXT_ENCODER = new TextEncoder();
+    var TEXT_DECODER = new TextDecoder();
     function mqttEncodeString(s) {
-      var bytes = new TextEncoder().encode(s);
+      var bytes = TEXT_ENCODER.encode(s);
       var out = new Uint8Array(2 + bytes.length);
       out[0] = bytes.length >> 8; out[1] = bytes.length & 255;
       out.set(bytes, 2);
@@ -504,6 +528,7 @@
       this.pingTimer = null;
       this.reconnectTimer = null;
       this.clientId = 'corrida-' + Math.random().toString(36).slice(2, 12);
+      this.topicBytes = mqttEncodeString(topic);
     }
     MiniMqtt.prototype.connect = function () {
       var self = this;
@@ -528,9 +553,11 @@
       };
       ws.onmessage = function (ev) {
         var chunk = new Uint8Array(ev.data);
-        var merged = new Uint8Array(self.buffer.length + chunk.length);
-        merged.set(self.buffer, 0); merged.set(chunk, self.buffer.length);
-        self.buffer = merged;
+        if (self.buffer.length) {
+          var merged = new Uint8Array(self.buffer.length + chunk.length);
+          merged.set(self.buffer, 0); merged.set(chunk, self.buffer.length);
+          self.buffer = merged;
+        } else self.buffer = chunk;
         self.drain(openTimeout);
       };
       ws.onerror = function () { try { ws.close(); } catch (e) {} };
@@ -566,8 +593,8 @@
         if (buf.length < pos + remLen) return;
         var type = buf[0] >> 4;
         var flags = buf[0] & 15;
-        var body = buf.slice(pos, pos + remLen);
-        this.buffer = buf.slice(pos + remLen);
+        var body = buf.subarray(pos, pos + remLen);
+        this.buffer = buf.subarray(pos + remLen);
         this.handlePacket(type, flags, body, openTimeout);
       }
     };
@@ -595,20 +622,26 @@
         var offset = 2 + topicLen;
         var qos = (flags >> 1) & 3;
         if (qos > 0) offset += 2;
-        var text = new TextDecoder().decode(body.slice(offset));
+        var text = TEXT_DECODER.decode(body.subarray(offset));
         var msg = null;
         try { msg = JSON.parse(text); } catch (e) { return; }
         if (msg) this.onMessage(msg);
       }
     };
-    MiniMqtt.prototype.publish = function (obj) {
-      if (!this.ws || this.ws.readyState !== 1 || !this.connected) return false;
+    MiniMqtt.prototype.buildPacket = function (obj) {
       var payload = concatBytes([
-        mqttEncodeString(this.topic),
-        new TextEncoder().encode(JSON.stringify(obj))
+        this.topicBytes,
+        TEXT_ENCODER.encode(JSON.stringify(obj))
       ]);
-      try { this.ws.send(mqttPacket(0x30, payload)); return true; }
+      return mqttPacket(0x30, payload);
+    };
+    MiniMqtt.prototype.publishPacket = function (packet) {
+      if (!this.ws || this.ws.readyState !== 1 || !this.connected) return false;
+      try { this.ws.send(packet); return true; }
       catch (e) { return false; }
+    };
+    MiniMqtt.prototype.publish = function (obj) {
+      return this.publishPacket(this.buildPacket(obj));
     };
     MiniMqtt.prototype.close = function () {
       this.intentionalClose = true;
@@ -683,8 +716,10 @@
     MultiMqtt.prototype.publish = function (obj) {
       obj._mid = this.uid + ':' + (++this.seq);
       this.markSeen(obj._mid); // o eco da própria mensagem é descartado
+      // codifica uma vez só e manda os mesmos bytes por todas as rotas
+      var packet = this.clients.length ? this.clients[0].buildPacket(obj) : null;
       var sent = false;
-      this.clients.forEach(function (c) { if (c.publish(obj)) sent = true; });
+      this.clients.forEach(function (c) { if (packet && c.publishPacket(packet)) sent = true; });
       return sent;
     };
     MultiMqtt.prototype.close = function () {
@@ -910,7 +945,7 @@
           if (car.spinT <= 0) car.angle = 0;
         } else {
           var targetAngle = input.steer * 0.34 * clamp(car.speed / 22, 0, 1);
-          car.angle += (targetAngle - car.angle) * Math.min(1, dt * 10);
+          car.angle += (targetAngle - car.angle) * Math.min(1, dt * 13);
           if (input.brake && !car.finished) {
             car.speed = Math.max(11, car.speed - 40 * dt);
           } else if (car.speed < maxSpeed) {
@@ -920,7 +955,7 @@
           }
           var latMax = 47 * clamp(car.speed / 22, 0.25, 1);
           var targetVx = input.steer * latMax;
-          car.vx += (targetVx - car.vx) * Math.min(1, dt * 7.5);
+          car.vx += (targetVx - car.vx) * Math.min(1, dt * 10.5);
         }
 
         car.x += car.vx * dt;
@@ -1058,22 +1093,35 @@
     /* ================================================================
        DESENHO (canvas 2D, resolução limitada pra celular fraco)
        ================================================================ */
-    var canvas = $('game-canvas'), ctx = canvas.getContext('2d');
+    var canvas = $('game-canvas');
+    var ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d');
     var view = { w: 0, h: 0 };
+    var lastCanvasKey = '';
     function resizeCanvas() {
-      var dpr = Math.min(window.devicePixelRatio || 1, 1.6);
+      var dpr = Math.min(window.devicePixelRatio || 1, QUALITY.dprCap);
       var w = window.innerWidth, h = window.innerHeight;
+      var key = w + 'x' + h + '@' + dpr;
+      if (key === lastCanvasKey) return;
+      lastCanvasKey = key;
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       view.w = w; view.h = h;
+      drawScene._skyKey = null;
+    }
+    function applyQuality(level) {
+      QUALITY.level = level;
+      QUALITY.dprCap = QUALITY_LEVELS[level].dprCap;
+      QUALITY.drawDist = QUALITY_LEVELS[level].drawDist;
+      QUALITY.particleCap = QUALITY_LEVELS[level].particleCap;
+      resizeCanvas();
     }
     window.addEventListener('resize', resizeCanvas);
     resizeCanvas();
 
     var particles = [];
     function spawnParticles(x, y, n, color, spread, life) {
-      for (var i = 0; i < n && particles.length < 140; i++) {
+      for (var i = 0; i < n && particles.length < QUALITY.particleCap; i++) {
         particles.push({
           x: x + (Math.random() - 0.5) * 4, y: y + (Math.random() - 0.5) * 4,
           vx: (Math.random() - 0.5) * (spread || 14), vy: -4 - Math.random() * 10,
@@ -1141,6 +1189,16 @@
       function groundStrip(x0, x1, y0, y1, fill) {
         quad(proj(x0, y1), proj(x1, y1), proj(x1, y0), proj(x0, y0), fill);
       }
+      // mesma faixa, mas com a projeção já calculada (sem objetos novos por faixa)
+      function stripQuad(x0, x1, pFar, pNear, scrFar, scrNear, fill) {
+        ctx.fillStyle = fill;
+        ctx.beginPath();
+        ctx.moveTo(cx + (x0 - camX) * unitX * pFar, scrFar);
+        ctx.lineTo(cx + (x1 - camX) * unitX * pFar, scrFar);
+        ctx.lineTo(cx + (x1 - camX) * unitX * pNear, scrNear);
+        ctx.lineTo(cx + (x0 - camX) * unitX * pNear, scrNear);
+        ctx.closePath(); ctx.fill();
+      }
 
       ctx.save();
       if (render.shake > 0) {
@@ -1150,22 +1208,36 @@
       }
 
       /* ---------- céu, sol, montanhas, nuvens ---------- */
-      var sky = ctx.createLinearGradient(0, 0, 0, horizon * 1.25);
-      sky.addColorStop(0, '#2b6cb8'); sky.addColorStop(0.7, '#7ec3ee'); sky.addColorStop(1, '#cdeffb');
-      ctx.fillStyle = sky;
+      // gradientes em cache: criar gradiente todo quadro pesa no celular
+      var skyKey = Math.round(horizon);
+      if (drawScene._skyKey !== skyKey) {
+        drawScene._skyKey = skyKey;
+        var sky = ctx.createLinearGradient(0, 0, 0, horizon * 1.25);
+        sky.addColorStop(0, '#2b6cb8'); sky.addColorStop(0.7, '#7ec3ee'); sky.addColorStop(1, '#cdeffb');
+        drawScene._sky = sky;
+      }
+      ctx.fillStyle = drawScene._sky;
       ctx.fillRect(-12, -12, W + 24, horizon + 14);
       var sunX = W * 0.8 - (me.x - 50) * 0.8, sunY = horizon * 0.42;
-      var sunG = ctx.createRadialGradient(sunX, sunY, 4, sunX, sunY, 90);
-      sunG.addColorStop(0, 'rgba(255,244,180,.95)');
-      sunG.addColorStop(0.25, 'rgba(255,224,120,.55)');
-      sunG.addColorStop(1, 'rgba(255,224,120,0)');
-      ctx.fillStyle = sunG;
-      ctx.fillRect(sunX - 90, sunY - 90, 180, 180);
+      if (QUALITY.level < 2) {
+        if (!drawScene._sun) {
+          var sunG = ctx.createRadialGradient(0, 0, 4, 0, 0, 90);
+          sunG.addColorStop(0, 'rgba(255,244,180,.95)');
+          sunG.addColorStop(0.25, 'rgba(255,224,120,.55)');
+          sunG.addColorStop(1, 'rgba(255,224,120,0)');
+          drawScene._sun = sunG;
+        }
+        ctx.save();
+        ctx.translate(sunX, sunY);
+        ctx.fillStyle = drawScene._sun;
+        ctx.fillRect(-90, -90, 180, 180);
+        ctx.restore();
+      }
       ctx.fillStyle = '#fff3b0';
       ctx.beginPath(); ctx.arc(sunX, sunY, 21, 0, 7); ctx.fill();
       // nuvens (parallax lento)
       ctx.fillStyle = 'rgba(255,255,255,.85)';
-      for (var cl = 0; cl < CLOUDS.length; cl++) {
+      for (var cl = 0; QUALITY.level < 2 && cl < CLOUDS.length; cl++) {
         var cloudSpan = W + 320;
         var cloudX = ((CLOUDS[cl].x * cloudSpan + render.now * CLOUDS[cl].speed - me.y * 0.35) % cloudSpan + cloudSpan) % cloudSpan - 160;
         var cloudY = horizon * CLOUDS[cl].y;
@@ -1196,45 +1268,59 @@
       ctx.lineTo(W + 20, horizon + 2);
       ctx.closePath(); ctx.fill();
 
-      /* ---------- chão, pista e zebras em faixas de 6 m ---------- */
+      /* ---------- chão, pista e zebras ----------
+         Perto do carro, faixas de 6 m; ao longe, faixas maiores (12/24 m),
+         onde o detalhe nem aparece. Metade do desenho, mesma sensação. */
       ctx.fillStyle = '#1d5c33';
       ctx.fillRect(-12, horizon, W + 24, H - horizon + 12);
-      var segLen = 6;
-      var firstSeg = Math.floor((me.y - 26) / segLen);
-      var lastSeg = Math.floor((me.y + 280) / segLen);
-      for (var sg = lastSeg; sg >= firstSeg; sg--) {
-        var y0 = sg * segLen, y1 = y0 + segLen;
-        var alt = ((sg % 2) + 2) % 2 === 0;
+      var drawDist = QUALITY.drawDist;
+      var segStarts = drawScene._segs || (drawScene._segs = []);
+      segStarts.length = 0;
+      var segY = Math.floor((me.y - 14) / 6) * 6;
+      var segEnd = me.y + drawDist;
+      while (segY < segEnd) {
+        segStarts.push(segY);
+        var aheadSeg = segY - me.y;
+        segY += aheadSeg < 55 ? 6 : (aheadSeg < 135 ? 12 : 24);
+      }
+      for (var sgi = segStarts.length - 1; sgi >= 0; sgi--) {
+        var y0 = segStarts[sgi];
+        var ahead0 = y0 - me.y;
+        var y1 = y0 + (ahead0 < 55 ? 6 : (ahead0 < 135 ? 12 : 24));
+        var alt = ((Math.floor(y0 / 6) % 2) + 2) % 2 === 0;
+        var pFar = camBack / Math.max((y1 - me.y) + camBack, 2.5);
+        var pNear = camBack / Math.max((y0 - me.y) + camBack, 2.5);
+        var scrFar = horizon + (baseY - horizon) * pFar;
+        var scrNear = horizon + (baseY - horizon) * pNear;
         // grama (faixas alternadas dão a sensação de velocidade)
-        var gFar = proj(0, y1), gNear = proj(0, y0);
         ctx.fillStyle = ((Math.floor(y0 / 12) % 2) + 2) % 2 === 0 ? '#21683a' : '#1e6136';
-        ctx.fillRect(-12, gFar.y, W + 24, Math.max(1, gNear.y - gFar.y + 1));
-        // zebras
-        groundStrip(-4.5, 0, y0, y1, alt ? '#e63946' : '#f4f6fb');
-        groundStrip(100, 104.5, y0, y1, alt ? '#e63946' : '#f4f6fb');
-        // asfalto
-        groundStrip(0, 100, y0, y1, alt ? '#39415a' : '#333b52');
+        ctx.fillRect(-12, scrFar, W + 24, Math.max(1, Math.min(scrNear, H + 24) - scrFar + 1));
+        // zebras e asfalto
+        stripQuad(-4.5, 0, pFar, pNear, scrFar, scrNear, alt ? '#e63946' : '#f4f6fb');
+        stripQuad(100, 104.5, pFar, pNear, scrFar, scrNear, alt ? '#e63946' : '#f4f6fb');
+        stripQuad(0, 100, pFar, pNear, scrFar, scrNear, alt ? '#39415a' : '#333b52');
         // faixas tracejadas
         if (((Math.floor(y0 / 12) % 2) + 2) % 2 === 0) {
-          [25, 50, 75].forEach(function (lx) {
-            groundStrip(lx - 0.55, lx + 0.55, y0, y1, 'rgba(255,255,255,.55)');
-          });
+          stripQuad(24.45, 25.55, pFar, pNear, scrFar, scrNear, 'rgba(255,255,255,.55)');
+          stripQuad(49.45, 50.55, pFar, pNear, scrFar, scrNear, 'rgba(255,255,255,.55)');
+          stripQuad(74.45, 75.55, pFar, pNear, scrFar, scrNear, 'rgba(255,255,255,.55)');
         }
       }
 
       /* ---------- desenhos no chão: chegada, turbo, óleo ---------- */
-      var ground = [];
+      var ground = drawScene._ground || (drawScene._ground = []);
+      ground.length = 0;
       [0, RACE_DIST].forEach(function (ly) {
-        if (ly > me.y - 30 && ly < me.y + 280) ground.push({ kind: 'line', y: ly });
+        if (ly > me.y - 30 && ly < me.y + drawDist) ground.push({ kind: 'line', y: ly });
       });
       for (var gpi = firstAfterY(render.track.pads, me.y - 24); gpi < render.track.pads.length; gpi++) {
         var gpd = render.track.pads[gpi];
-        if (gpd.y >= me.y + 280) break;
+        if (gpd.y >= me.y + drawDist) break;
         ground.push({ kind: 'pad', y: gpd.y, o: gpd });
       }
       for (var goi = firstAfterY(render.track.obstacles, me.y - 24); goi < render.track.obstacles.length; goi++) {
         var gob = render.track.obstacles[goi];
-        if (gob.y >= me.y + 280) break;
+        if (gob.y >= me.y + drawDist) break;
         if (gob.type === 'oleo') ground.push({ kind: 'oleo', y: gob.y, o: gob });
       }
       ground.sort(function (a, b) { return b.y - a.y; });
@@ -1274,11 +1360,12 @@
       });
 
       /* ---------- objetos em pé, do longe pro perto ---------- */
-      var upright = [];
+      var upright = drawScene._upright || (drawScene._upright = []);
+      upright.length = 0;
       // árvores e placas nas laterais (determinísticas por trecho)
       var sideSeg = 30;
       var firstSide = Math.floor((me.y - 20) / sideSeg);
-      var lastSide = Math.floor((me.y + 280) / sideSeg);
+      var lastSide = Math.floor((me.y + drawDist) / sideSeg);
       for (var ss = firstSide; ss <= lastSide; ss++) {
         var srnd = mulberry32(ss * 7919 + 13);
         for (var side = 0; side < 2; side++) {
@@ -1290,26 +1377,27 @@
         }
       }
       for (var dm = 500; dm < RACE_DIST; dm += 500) {
-        if (dm > me.y - 20 && dm < me.y + 280) upright.push({ kind: 'dist', x: 109, y: dm, v: dm });
+        if (dm > me.y - 20 && dm < me.y + drawDist) upright.push({ kind: 'dist', x: 109, y: dm, v: dm });
       }
       for (var uoi = firstAfterY(render.track.obstacles, me.y - 14); uoi < render.track.obstacles.length; uoi++) {
         var uob = render.track.obstacles[uoi];
-        if (uob.y >= me.y + 280) break;
+        if (uob.y >= me.y + drawDist) break;
         if (uob.type !== 'oleo') upright.push({ kind: uob.type, x: uob.x, y: uob.y, o: uob });
       }
       render.cars.forEach(function (car) {
-        if (car.y > me.y - 5 && car.y < me.y + 280) upright.push({ kind: 'car', x: car.x, y: car.y, car: car });
+        if (car.y > me.y - 5 && car.y < me.y + drawDist) upright.push({ kind: 'car', x: car.x, y: car.y, car: car });
       });
       upright.sort(function (a, b) { return b.y - a.y; });
 
-      var labels = [];
+      var labels = drawScene._labels || (drawScene._labels = []);
+      labels.length = 0;
       upright.forEach(function (u) {
         var pr = proj(u.x, u.y);
         if (pr.dz < 5) return;
         var s = unitX * pr.p; // px por unidade do mundo nessa distância
         if (u.kind === 'tree') {
           var th = (30 + u.v * 16) * s;
-          if (th < 3) return;
+          if (th < 6) return;
           ctx.fillStyle = 'rgba(0,0,0,.28)';
           ctx.beginPath(); ctx.ellipse(pr.x + th * 0.06, pr.y, th * 0.3, th * 0.07, 0, 0, 7); ctx.fill();
           ctx.fillStyle = '#5b3a1e';
@@ -1322,7 +1410,7 @@
           ctx.beginPath(); ctx.arc(pr.x - th * 0.12, pr.y - th * 0.8, th * 0.16, 0, 7); ctx.fill();
         } else if (u.kind === 'sign') {
           var bh = 13 * s;
-          if (bh < 3) return;
+          if (bh < 7) return;
           ctx.fillStyle = '#39415a';
           ctx.fillRect(pr.x - bh * 0.03, pr.y - bh * 0.55, bh * 0.06, bh * 0.55);
           ctx.fillStyle = '#101623';
@@ -1334,7 +1422,7 @@
           ctx.fillText('»»', pr.x, pr.y - bh * 0.63);
         } else if (u.kind === 'dist') {
           var dh = 14 * s;
-          if (dh < 4) return;
+          if (dh < 8) return;
           ctx.fillStyle = '#39415a';
           ctx.fillRect(pr.x - dh * 0.03, pr.y - dh * 0.5, dh * 0.06, dh * 0.5);
           ctx.fillStyle = '#101623';
@@ -1346,7 +1434,7 @@
           ctx.fillText(u.v + 'm', pr.x, pr.y - dh * 0.62);
         } else if (u.kind === 'cone') {
           var cw = 7 * s, chh = 9 * s;
-          if (chh < 2) return;
+          if (chh < 3) return;
           ctx.fillStyle = 'rgba(0,0,0,.32)';
           ctx.beginPath(); ctx.ellipse(pr.x + cw * 0.08, pr.y, cw * 0.55, chh * 0.1, 0, 0, 7); ctx.fill();
           ctx.fillStyle = '#ff6b1a';
@@ -1366,7 +1454,7 @@
           ctx.fillRect(pr.x - cw * 0.58, pr.y - chh * 0.09, cw * 1.16, chh * 0.09);
         } else if (u.kind === 'barreira') {
           var bw = u.o.w * s, bhh = 8.5 * s;
-          if (bhh < 2) return;
+          if (bhh < 3) return;
           ctx.fillStyle = 'rgba(0,0,0,.35)';
           ctx.beginPath(); ctx.ellipse(pr.x, pr.y, bw * 0.55, bhh * 0.12, 0, 0, 7); ctx.fill();
           ctx.fillStyle = '#2b3242';
@@ -1420,10 +1508,16 @@
         ctx.lineWidth = 2;
         ctx.lineCap = 'round';
         for (var sl = 0; sl < 14; sl++) {
-          var sr = mulberry32(sl * 97 + Math.floor(render.now * 18) * 13);
-          var edge = sr() < 0.5 ? sr() * W * 0.14 : W - sr() * W * 0.14;
-          var ly2 = horizon + sr() * (H - horizon);
-          var len = 26 + sr() * 60;
+          var hh = ((sl * 97 + Math.floor(render.now * 18) * 13) * 2654435761) >>> 0;
+          hh = (hh ^ (hh >> 13)) >>> 0;
+          var r1 = hh / 4294967296;
+          hh = (hh * 1664525 + 1013904223) >>> 0;
+          var r2 = hh / 4294967296;
+          hh = (hh * 1664525 + 1013904223) >>> 0;
+          var r3 = hh / 4294967296;
+          var edge = r1 < 0.5 ? r2 * W * 0.14 : W - r2 * W * 0.14;
+          var ly2 = horizon + r3 * (H - horizon);
+          var len = 26 + r1 * 60;
           ctx.beginPath();
           ctx.moveTo(edge, ly2);
           ctx.lineTo(edge + (edge < W / 2 ? -len * 0.35 : len * 0.35), ly2 + len);
@@ -1465,15 +1559,17 @@
       if (car.flags & 4) {
         [-w * 0.27, w * 0.27].forEach(function (fx) {
           var fl = h * (0.4 + Math.random() * 0.3);
-          var fg = ctx.createLinearGradient(0, -h * 0.06, 0, -h * 0.06 + fl);
-          fg.addColorStop(0, 'rgba(255,240,170,.95)');
-          fg.addColorStop(0.45, 'rgba(255,140,30,.85)');
-          fg.addColorStop(1, 'rgba(255,60,30,0)');
-          ctx.fillStyle = fg;
+          ctx.fillStyle = 'rgba(255,120,30,.85)';
           ctx.beginPath();
           ctx.moveTo(fx - w * 0.07, -h * 0.08);
           ctx.lineTo(fx, -h * 0.08 + fl);
           ctx.lineTo(fx + w * 0.07, -h * 0.08);
+          ctx.closePath(); ctx.fill();
+          ctx.fillStyle = 'rgba(255,240,170,.95)';
+          ctx.beginPath();
+          ctx.moveTo(fx - w * 0.04, -h * 0.08);
+          ctx.lineTo(fx, -h * 0.08 + fl * 0.55);
+          ctx.lineTo(fx + w * 0.04, -h * 0.08);
           ctx.closePath(); ctx.fill();
         });
       }
@@ -1483,11 +1579,19 @@
       roundRect(ctx, -w * 0.52, -h * 0.34, w * 0.17, h * 0.36, w * 0.05); ctx.fill();
       roundRect(ctx, w * 0.35, -h * 0.34, w * 0.17, h * 0.36, w * 0.05); ctx.fill();
 
-      // carroceria (traseira)
-      var bg = ctx.createLinearGradient(-w / 2, 0, w / 2, 0);
-      bg.addColorStop(0, color.dark); bg.addColorStop(0.5, color.body); bg.addColorStop(1, color.dark);
-      ctx.fillStyle = bg;
-      roundRect(ctx, -w / 2, -h * 0.62, w, h * 0.62, w * 0.14); ctx.fill();
+      // carroceria (traseira): cor cheia com laterais sombreadas
+      ctx.save();
+      roundRect(ctx, -w / 2, -h * 0.62, w, h * 0.62, w * 0.14);
+      ctx.clip();
+      ctx.fillStyle = color.body;
+      ctx.fillRect(-w / 2, -h * 0.62, w, h * 0.62);
+      ctx.fillStyle = color.dark;
+      ctx.globalAlpha = 0.55;
+      ctx.fillRect(-w / 2, -h * 0.62, w * 0.17, h * 0.62);
+      ctx.fillRect(w * 0.33, -h * 0.62, w * 0.17, h * 0.62);
+      ctx.globalAlpha = 1;
+      ctx.restore();
+      roundRect(ctx, -w / 2, -h * 0.62, w, h * 0.62, w * 0.14);
       if (isMe) { ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = Math.max(1.5, w * 0.03); ctx.stroke(); }
 
       // cabine / teto (trapézio) com vidro traseiro
@@ -1548,9 +1652,14 @@
     function drawCarLabel(car, px, topY, s) {
       var isMe = car.idx === render.myIdx;
       var label = car.name + (car.place ? ' · ' + car.place + 'º' : '');
-      var fontPx = clamp(9 + s * 1.1, 10, 13);
+      var fontPx = Math.round(clamp(9 + s * 1.1, 10, 13) * 2) / 2;
       ctx.font = '800 ' + fontPx + 'px Archivo, sans-serif';
-      var tw = ctx.measureText(label).width + 14;
+      var lwKey = label + '|' + fontPx;
+      if (car._lwKey !== lwKey) {
+        car._lwKey = lwKey;
+        car._lw = ctx.measureText(label).width + 14;
+      }
+      var tw = car._lw;
       var ly = topY - 14;
       ctx.fillStyle = isMe ? 'rgba(255,210,63,.95)' : 'rgba(12,19,34,.82)';
       roundRect(ctx, px - tw / 2, ly - 10, tw, 20, 10); ctx.fill();
@@ -1598,6 +1707,10 @@
       connRoutes: 0,
       everConnected: false,
       connWasDown: false,
+      predX: null,
+      hudDots: [],
+      lastHudAt: 0,
+      _cdState: null,
       lastBroadcastAt: 0,
       lastLobbyAt: 0,
       timers: []
@@ -1784,7 +1897,7 @@
       }, 1000));
       app.timers.push(setInterval(function () {
         if (app.role === 'guest' && (app.phase === 'race' || app.phase === 'count') && !app.spectating) sendInput(true);
-      }, 250));
+      }, 400));
     }
     function sendJoin() {
       if (app.mqtt && app.mqtt.publish({ t: 'join', id: app.me.id, n: app.me.name, c: app.me.color })) {
@@ -1856,6 +1969,9 @@
       app.phase = 'menu'; app.joined = false; app.spectating = false;
       app.guestSnaps = []; app.resultsShown = false;
       app.lastSnapSeq = -1; app.seenEvents = {}; app.lastInputKey = '';
+      app.predX = null;
+      app.input = { left: false, right: false, brake: false };
+      document.querySelectorAll('.tc-btn.pressed').forEach(function (b) { b.classList.remove('pressed'); });
       app.connRoutes = 0; app.everConnected = false; app.connWasDown = false;
       releaseWakeLock();
       $('results').classList.remove('show');
@@ -1917,6 +2033,8 @@
       startRaceAsHost();
     }
     function enterGameScreen() {
+      app._cdState = null;
+      $('countdown').classList.remove('show');
       $('results').classList.remove('show');
       buildProgressDots();
       showScreen('game');
@@ -1925,12 +2043,14 @@
     function buildProgressDots() {
       var bar = $('hud-progress');
       bar.querySelectorAll('.pdot').forEach(function (d) { d.remove(); });
+      app.hudDots = [];
       (app.roster || []).forEach(function (r, i) {
         var d = document.createElement('div');
         d.className = 'pdot' + (i === app.myIdx ? ' me' : '');
         d.style.background = COLORS[r.color].body;
         d.style.left = '0%';
         bar.appendChild(d);
+        app.hudDots.push(d);
       });
     }
 
@@ -2012,6 +2132,7 @@
         render.track = app.guestTrack;
         render.myIdx = app.myIdx;
         app.guestSnaps = [];
+        app.predX = null;
         app.phase = 'count';
         app.resultsShown = false;
         app.countShown = null;
@@ -2032,7 +2153,7 @@
           app.lastSnapSeq = msg.sq;
         }
         app.guestSnaps.push({ at: performance.now(), msg: msg });
-        if (app.guestSnaps.length > 16) app.guestSnaps.shift();
+        if (app.guestSnaps.length > 10) app.guestSnaps.shift();
         if (msg.ev && msg.ev.length) handleEvents(msg.ev, msg);
         if (msg.ph === 'race' && app.phase === 'count') app.phase = 'race';
         if (msg.ph === 'results' && !app.resultsShown) {
@@ -2129,8 +2250,13 @@
     });
     function bindTouchButton(id, prop) {
       var el = $(id);
+      var activeId = null;
       function on(e) {
+        if (activeId !== null) return;
+        activeId = e.pointerId;
         e.preventDefault();
+        // captura o dedo: deslizar um pouco não solta o botão no meio da curva
+        try { el.setPointerCapture(e.pointerId); } catch (err) {}
         audioInit();
         document.body.classList.add('touch');
         app.input[prop] = true;
@@ -2138,6 +2264,8 @@
         if (app.role === 'guest') sendInput();
       }
       function off(e) {
+        if (e.pointerId !== activeId) return;
+        activeId = null;
         e.preventDefault();
         app.input[prop] = false;
         el.classList.remove('pressed');
@@ -2146,7 +2274,7 @@
       el.addEventListener('pointerdown', on);
       el.addEventListener('pointerup', off);
       el.addEventListener('pointercancel', off);
-      el.addEventListener('pointerleave', off);
+      el.addEventListener('lostpointercapture', off);
       el.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     }
     bindTouchButton('tc-left', 'left');
@@ -2155,6 +2283,11 @@
     if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) {
       document.body.classList.add('touch');
     }
+    window.addEventListener('blur', function () {
+      app.input = { left: false, right: false, brake: false };
+      document.querySelectorAll('.tc-btn.pressed').forEach(function (b) { b.classList.remove('pressed'); });
+      if (app.role === 'guest') sendInput(true);
+    });
     window.addEventListener('pointerdown', function () { audioInit(); }, { once: true });
 
     /* ---------- tela acesa e retorno do segundo plano ---------- */
@@ -2232,6 +2365,9 @@
       if (hudCache[id] !== value) { hudCache[id] = value; $(id).textContent = value; }
     }
     function updateHud(force) {
+      var nowMs = performance.now();
+      if (!force && nowMs - app.lastHudAt < 90) return;
+      app.lastHudAt = nowMs;
       var cars = render.cars;
       if (!cars.length) return;
       var me = cars[app.myIdx] || cars[0];
@@ -2247,8 +2383,8 @@
       var dist = clamp(Math.round(me.y), 0, RACE_DIST);
       setText('hud-dist', me.place ? 'Chegou em ' + me.place + 'º!' : dist + '/' + RACE_DIST + ' m');
       setText('hud-turbo', (me.flags & 4) ? 'TURBO!' : '');
-      $('hud-fill').style.width = (clamp(me.y / RACE_DIST, 0, 1) * 100) + '%';
-      var dots = $('hud-progress').querySelectorAll('.pdot');
+      $('hud-fill').style.transform = 'scaleX(' + clamp(me.y / RACE_DIST, 0, 1) + ')';
+      var dots = app.hudDots;
       cars.forEach(function (car, i) {
         if (dots[i]) dots[i].style.left = (clamp(car.y / RACE_DIST, 0, 1) * 100) + '%';
       });
@@ -2257,26 +2393,28 @@
 
     /* ---------- contagem regressiva ---------- */
     function updateCountdown(cd, phase) {
-      var box = $('countdown'), num = $('countdown-num');
       var now = performance.now();
-      if (now < app.goFlashUntil) {
-        box.classList.add('show');
-        num.textContent = 'VAI!';
-        num.classList.add('go');
-        return;
+      var state, text = '';
+      if (now < app.goFlashUntil) { state = 'go'; text = 'VAI!'; }
+      else if (phase !== 'count' || cd == null) state = 'off';
+      else {
+        var shown = Math.ceil(cd - 0.6);
+        if (shown < 1) state = 'off';
+        else { state = 'n' + shown; text = String(shown); }
       }
-      if (phase !== 'count' || cd == null) {
+      if (app._cdState === state) return;
+      app._cdState = state;
+      var box = $('countdown'), num = $('countdown-num');
+      if (state === 'off') {
         box.classList.remove('show');
         app.countShown = null;
         return;
       }
-      var shown = Math.ceil(cd - 0.6);
-      if (shown < 1) { box.classList.remove('show'); return; }
       box.classList.add('show');
-      num.classList.remove('go');
-      if (app.countShown !== shown) {
-        app.countShown = shown;
-        num.textContent = shown;
+      num.textContent = text;
+      num.classList.toggle('go', state === 'go');
+      if (state !== 'go') {
+        app.countShown = +text;
         sfx.count();
       }
     }
@@ -2284,19 +2422,21 @@
     /* ---------- sincronização visual ---------- */
     function syncRenderFromRace() {
       var race = app.race;
-      render.cars = race.cars.map(function (c) {
-        return {
-          idx: c.idx, x: c.x, y: c.y, angle: c.angle, speed: c.speed,
-          flags: carFlags(c), place: c.place,
-          name: c.name, color: c.color
-        };
+      if (render.cars.length !== race.cars.length) {
+        render.cars = race.cars.map(function () { return {}; });
+      }
+      race.cars.forEach(function (c, i) {
+        var r = render.cars[i];
+        r.idx = c.idx; r.x = c.x; r.y = c.y; r.angle = c.angle; r.speed = c.speed;
+        r.flags = carFlags(c); r.place = c.place;
+        r.name = c.name; r.color = c.color;
       });
       render.myIdx = app.spectating ? -1 : app.myIdx;
     }
-    function syncRenderFromSnaps() {
+    function syncRenderFromSnaps(dt) {
       var snaps = app.guestSnaps;
       if (!snaps.length || !app.roster) return { cd: null, ph: app.phase };
-      var renderAt = performance.now() - 130;
+      var renderAt = performance.now() - 75;
       var prev = snaps[0], next = snaps[snaps.length - 1];
       for (var i = 0; i < snaps.length; i++) {
         if (snaps[i].at <= renderAt) prev = snaps[i];
@@ -2308,22 +2448,57 @@
       // por até 240ms em vez de congelar e depois pular
       var extra = renderAt > next.at ? Math.min(renderAt - next.at, 240) / 1000 : 0;
       var a = prev.msg, b = next.msg;
-      render.cars = app.roster.map(function (r, idx) {
+      if (render.cars.length !== app.roster.length) {
+        render.cars = app.roster.map(function () { return {}; });
+      }
+      app.roster.forEach(function (r, idx) {
         var ca = a.cars[idx] || b.cars[idx], cb = b.cars[idx] || ca;
-        if (!cb) return { idx: idx, x: 50, y: 0, angle: 0, speed: 0, flags: 0, place: 0, name: r.name, color: r.color };
+        var out = render.cars[idx];
+        out.idx = idx; out.name = r.name; out.color = r.color;
+        if (!cb) {
+          out.x = 50; out.y = 0; out.angle = 0; out.speed = 0; out.flags = 0; out.place = 0;
+          return;
+        }
         var dAng = cb[3] - ca[3];
         while (dAng > Math.PI) dAng -= Math.PI * 2;
         while (dAng < -Math.PI) dAng += Math.PI * 2;
         var vx = span > 0 ? clamp((cb[0] - ca[0]) / (span / 1000), -47, 47) : 0;
-        return {
-          idx: idx,
-          x: clamp(lerp(ca[0], cb[0], t) + vx * extra, 5.5, TRACK_W - 5.5),
-          y: lerp(ca[1], cb[1], t) + cb[2] * extra,
-          speed: cb[2], angle: ca[3] + dAng * t,
-          flags: cb[4], place: cb[5],
-          name: r.name, color: r.color
-        };
+        out.x = clamp(lerp(ca[0], cb[0], t) + vx * extra, 5.5, TRACK_W - 5.5);
+        out.y = lerp(ca[1], cb[1], t) + cb[2] * extra;
+        out.speed = cb[2];
+        out.angle = ca[3] + dAng * t;
+        out.flags = cb[4];
+        out.place = cb[5];
       });
+      /* Previsão local do próprio carro: o toque vira curva na hora,
+         sem esperar a ida e volta até o anfitrião. Parte do último
+         estado recebido e projeta com o comando atual; quando o
+         estado novo chega, a projeção se corrige sozinha. */
+      var meR = render.cars[app.myIdx];
+      if (meR && !app.spectating && b.ph === 'race' && !(meR.flags & 1) && !(meR.flags & 8) && meR.speed > 3) {
+        var latest = b.cars[app.myIdx];
+        if (latest) {
+          var steerIn = (app.input.right ? 1 : 0) - (app.input.left ? 1 : 0);
+          var horizonMs = clamp(performance.now() - next.at, 0, 200) + 70;
+          var prevMe = a.cars[app.myIdx];
+          var pvx = span > 0 && prevMe ? clamp((latest[0] - prevMe[0]) / (span / 1000), -47, 47) : 0;
+          var px = latest[0];
+          var latMax = 47 * clamp(latest[2] / 22, 0.25, 1);
+          var pSteps = Math.max(1, Math.round(horizonMs / 16));
+          for (var ps = 0; ps < pSteps; ps++) {
+            pvx += (steerIn * latMax - pvx) * Math.min(1, 0.016 * 10.5);
+            px += pvx * 0.016;
+          }
+          px = clamp(px, 5.5, TRACK_W - 5.5);
+          if (app.predX == null || Math.abs(px - app.predX) > 16) app.predX = px;
+          else app.predX += (px - app.predX) * Math.min(1, (dt || 0.016) * 16);
+          meR.x = app.predX;
+          var targetAngle = steerIn * 0.34 * clamp(meR.speed / 22, 0, 1);
+          meR.angle += (targetAngle - meR.angle) * Math.min(1, (dt || 0.016) * 14);
+        }
+      } else {
+        app.predX = null;
+      }
       render.myIdx = app.spectating ? -1 : app.myIdx;
       return { cd: b.cd, ph: b.ph };
     }
@@ -2331,12 +2506,34 @@
     /* ---------- loop principal ---------- */
     var lastFrame = performance.now();
     var simAcc = 0;
+    var screenGameEl = $('screen-game');
+    var frameEma = 0, frameChecks = 0, goodStreak = 0, lastQualityAt = 0;
     function frame(nowMs) {
       requestAnimationFrame(frame);
-      var dt = Math.min(0.05, (nowMs - lastFrame) / 1000);
+      var rawDt = (nowMs - lastFrame) / 1000;
+      var dt = Math.min(0.05, rawDt);
       lastFrame = nowMs;
       render.now += dt;
-      if (!$('screen-game').classList.contains('active')) return;
+      if (!screenGameEl.classList.contains('active')) return;
+      // se o aparelho não segura ~50 quadros/s, baixa a qualidade sozinho
+      var cappedDt = Math.min(rawDt, 0.1);
+      frameEma = frameEma ? frameEma * 0.96 + cappedDt * 0.04 : cappedDt;
+      if (++frameChecks >= 90) {
+        frameChecks = 0;
+        if (frameEma > 0.0205 && QUALITY.level < 2) {
+          applyQuality(QUALITY.level + 1);
+          lastQualityAt = nowMs;
+          goodStreak = 0;
+          frameEma = 0;
+        } else if (frameEma < 0.0172 && QUALITY.level > 0 && nowMs - lastQualityAt > 15000) {
+          if (++goodStreak >= 6) {
+            applyQuality(QUALITY.level - 1);
+            lastQualityAt = nowMs;
+            goodStreak = 0;
+            frameEma = 0;
+          }
+        } else goodStreak = 0;
+      }
 
       if ((app.role === 'host' || app.role === 'solo') && app.race) {
         var race = app.race;
@@ -2365,7 +2562,7 @@
         }
         // transmissão do estado pros convidados
         if (app.role === 'host' && app.mqtt) {
-          var interval = race.phase === 'results' ? 600 : 66;
+          var interval = race.phase === 'results' ? 600 : 60;
           if (nowMs - app.lastBroadcastAt >= interval) {
             app.lastBroadcastAt = nowMs;
             var snap = snapshotRace(race);
@@ -2383,7 +2580,7 @@
           spawnParticles(me.x, me.y - 5, 1, '#e8edf7', 8, 0.5);
         }
       } else if (app.role === 'guest') {
-        var info = syncRenderFromSnaps();
+        var info = syncRenderFromSnaps(dt);
         updateCountdown(info.cd, info.ph);
       }
       drawScene(dt);
