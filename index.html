@@ -527,6 +527,8 @@
       this.connected = false;
       this.pingTimer = null;
       this.reconnectTimer = null;
+      this.rtt = 9999;        // latência medida dessa rota (ping/pong do MQTT)
+      this.pingSentAt = 0;
       this.clientId = 'corrida-' + Math.random().toString(36).slice(2, 12);
       this.topicBytes = mqttEncodeString(topic);
     }
@@ -564,6 +566,7 @@
       ws.onclose = function () {
         clearTimeout(openTimeout);
         self.connected = false;
+        self.rtt = 9999;
         clearInterval(self.pingTimer);
         if (self.intentionalClose) { self.onStatus('closed'); return; }
         self.failures++;
@@ -613,10 +616,18 @@
         this.connected = true;
         this.failures = 0;
         clearInterval(this.pingTimer);
-        this.pingTimer = setInterval(function () {
-          if (self.ws && self.ws.readyState === 1) self.ws.send(mqttPacket(0xC0, new Uint8Array(0)));
-        }, 22000);
+        // ping a cada 5s: mantém a conexão viva E mede a latência da
+        // rota, pra corrida usar só os servidores mais rápidos
+        this.pingTimer = setInterval(function () { self.sendPing(); }, 5000);
+        this.sendPing();
         this.onStatus('connected');
+      } else if (type === 13) {
+        // PINGRESP: fecha a medição de latência dessa rota
+        if (this.pingSentAt) {
+          var sample = performance.now() - this.pingSentAt;
+          this.rtt = this.rtt >= 9999 ? sample : this.rtt * 0.6 + sample * 0.4;
+          this.pingSentAt = 0;
+        }
       } else if (type === 3) {
         var topicLen = (body[0] << 8) | body[1];
         var offset = 2 + topicLen;
@@ -635,8 +646,17 @@
       ]);
       return mqttPacket(0x30, payload);
     };
-    MiniMqtt.prototype.publishPacket = function (packet) {
+    MiniMqtt.prototype.sendPing = function () {
+      if (!this.ws || this.ws.readyState !== 1) return;
+      this.pingSentAt = performance.now();
+      try { this.ws.send(mqttPacket(0xC0, new Uint8Array(0))); } catch (e) {}
+    };
+    MiniMqtt.prototype.publishPacket = function (packet, dropIfBusy) {
       if (!this.ws || this.ws.readyState !== 1 || !this.connected) return false;
+      // Pacote de corrida velho não vale nada: se a rota já tem fila,
+      // descarta em vez de enfileirar atrás dos anteriores — é essa
+      // fila crescendo que fazia o convidado congelar e depois pular.
+      if (dropIfBusy && this.ws.bufferedAmount > 8192) return false;
       try { this.ws.send(packet); return true; }
       catch (e) { return false; }
     };
@@ -655,11 +675,14 @@
       this.connected = false;
     };
     /* Várias rotas ao mesmo tempo: conecta em todos os brokers em
-       paralelo (com leve atraso entre eles pra não pesar no celular),
-       publica em todos os que estiverem de pé e descarta duplicatas
-       pelo _mid. Anfitrião e convidados se encontram em qualquer
-       broker que os dois consigam alcançar — se um cair ou estiver
-       lento na rede de alguém, os outros seguram a sala sem travar. */
+       paralelo (com leve atraso entre eles pra não pesar no celular)
+       e descarta duplicatas pelo _mid. Mensagem de controle (entrar,
+       sala, largada) vai por todas as rotas — é rara e precisa chegar.
+       Já o tráfego da corrida (estado ~10x/s, comandos) vai só pelas
+       2 rotas mais rápidas medidas: duplicar isso nos 4 brokers era
+       ~67 msg/s saindo do celular do anfitrião e chegando em cada
+       convidado, e a fila nos brokers públicos fazia todo mundo
+       travar, menos quem criava a sala (que simula local). */
     function MultiMqtt(topic, onMessage, onStatus) {
       this.topic = topic;
       this.onMessage = onMessage;
@@ -713,13 +736,21 @@
         : this.everConnected ? 'reconnecting' : 'connecting';
       this.onStatus(status, count, st);
     };
-    MultiMqtt.prototype.publish = function (obj) {
+    MultiMqtt.prototype.publish = function (obj, fast) {
       obj._mid = this.uid + ':' + (++this.seq);
       this.markSeen(obj._mid); // o eco da própria mensagem é descartado
-      // codifica uma vez só e manda os mesmos bytes por todas as rotas
+      // codifica uma vez só e manda os mesmos bytes pelas rotas escolhidas
       var packet = this.clients.length ? this.clients[0].buildPacket(obj) : null;
+      var targets = this.clients;
+      if (fast) {
+        // corrida: só as 2 rotas conectadas de menor latência, e sem
+        // enfileirar atrás de pacote velho (dropIfBusy)
+        targets = this.clients.filter(function (c) { return c.connected; })
+          .sort(function (a, b) { return a.rtt - b.rtt; }).slice(0, 2);
+        if (!targets.length) targets = this.clients;
+      }
       var sent = false;
-      this.clients.forEach(function (c) { if (packet && c.publishPacket(packet)) sent = true; });
+      targets.forEach(function (c) { if (packet && c.publishPacket(packet, fast)) sent = true; });
       return sent;
     };
     MultiMqtt.prototype.close = function () {
@@ -1073,7 +1104,9 @@
       return (car.spinT > 0 ? 1 : 0) | (car.turboT > 0 ? 4 : 0) | (car.finished ? 8 : 0);
     }
     function snapshotRace(race) {
-      var cutoff = Date.now() - 1600;
+      // eventos repetidos por 800ms já cobrem pacote perdido; janela
+      // maior só engordava cada pacote de estado
+      var cutoff = Date.now() - 800;
       race.recentEvents = race.recentEvents.filter(function (ev) { return ev[3] > cutoff; });
       return {
         t: 's', ph: race.phase, seed: race.seed, sq: ++race.snapSeq,
@@ -1086,7 +1119,7 @@
             carFlags(c), c.place
           ];
         }),
-        ev: race.recentEvents.map(function (ev) { return [ev[0], ev[1], ev[2]]; })
+        ev: race.recentEvents.slice(-14).map(function (ev) { return [ev[0], ev[1], ev[2]]; })
       };
     }
 
@@ -1708,6 +1741,12 @@
       everConnected: false,
       connWasDown: false,
       predX: null,
+      predY: null,
+      predVx: 0,
+      predSpeed: null,
+      lastSnapAt: 0,       // último estado recebido (convidado)
+      snapBurstUntil: 0,   // anfitrião: mandar estado por todas as rotas até aqui
+      lastFullSnapAt: 0,   // anfitrião: último estado "seguro" por todas as rotas
       hudDots: [],
       lastHudAt: 0,
       _cdState: null,
@@ -1883,6 +1922,13 @@
             });
           }
         }
+        if (app.role === 'guest' && (app.phase === 'race' || app.phase === 'count') && app.roster &&
+            now - app.lastSnapAt > 2500 && now - app.lastNeedAt > 1500) {
+          // estado parou de chegar: pede socorro por todas as rotas;
+          // o anfitrião responde mandando o estado por todas também
+          app.lastNeedAt = now;
+          if (app.mqtt) app.mqtt.publish({ t: 'need', id: app.me.id });
+        }
         if (app.role === 'guest' && app.phase === 'lobby') {
           // tentativa de entrada a cada 1s; já dentro, só presença espaçada
           if (!app.joined || now - app.lastJoinAt > 2500) sendJoin();
@@ -1911,7 +1957,9 @@
       var key = s + '/' + b;
       if (!force && key === app.lastInputKey) return; // só manda quando muda (o timer mantém a presença)
       app.lastInputKey = key;
-      app.mqtt.publish({ t: 'in', id: app.me.id, s: s, b: b });
+      // mudança de comando vai pelas rotas rápidas; a presença
+      // periódica (force) vai por todas, como seguro contra rota morta
+      app.mqtt.publish({ t: 'in', id: app.me.id, s: s, b: b }, !force);
     }
 
     function createRoom() {
@@ -1969,7 +2017,7 @@
       app.phase = 'menu'; app.joined = false; app.spectating = false;
       app.guestSnaps = []; app.resultsShown = false;
       app.lastSnapSeq = -1; app.seenEvents = {}; app.lastInputKey = '';
-      app.predX = null;
+      app.predX = null; app.predY = null; app.predSpeed = null; app.predVx = 0;
       app.input = { left: false, right: false, brake: false };
       document.querySelectorAll('.tc-btn.pressed').forEach(function (b) { b.classList.remove('pressed'); });
       app.connRoutes = 0; app.everConnected = false; app.connWasDown = false;
@@ -2034,6 +2082,7 @@
     }
     function enterGameScreen() {
       app._cdState = null;
+      render.cars = []; // posições suavizadas da corrida anterior não vazam pra essa
       $('countdown').classList.remove('show');
       $('results').classList.remove('show');
       buildProgressDots();
@@ -2087,6 +2136,9 @@
             car.autoDrive = false;
           }
         } else if (msg.t === 'need' && app.race) {
+          // alguém não está recebendo o estado pelas rotas rápidas:
+          // por alguns segundos manda por todas, sem exceção
+          app.snapBurstUntil = Date.now() + 3500;
           app.mqtt.publish({ t: 'start', from: app.me.id, seed: app.race.seed, roster: app.roster });
         } else if (msg.t === 'leave' && msg.id !== app.me.id) {
           app.lobby.players = app.lobby.players.filter(function (p) { return p.id !== msg.id; });
@@ -2132,7 +2184,8 @@
         render.track = app.guestTrack;
         render.myIdx = app.myIdx;
         app.guestSnaps = [];
-        app.predX = null;
+        app.predX = null; app.predY = null; app.predSpeed = null; app.predVx = 0;
+        app.lastSnapAt = Date.now();
         app.phase = 'count';
         app.resultsShown = false;
         app.countShown = null;
@@ -2152,6 +2205,7 @@
           if (msg.sq <= app.lastSnapSeq) return; // chegou fora de ordem por outra rota
           app.lastSnapSeq = msg.sq;
         }
+        app.lastSnapAt = Date.now();
         app.guestSnaps.push({ at: performance.now(), msg: msg });
         if (app.guestSnaps.length > 10) app.guestSnaps.shift();
         if (msg.ev && msg.ev.length) handleEvents(msg.ev, msg);
@@ -2444,9 +2498,12 @@
       }
       var span = next.at - prev.at;
       var t = span > 0 ? clamp((renderAt - prev.at) / span, 0, 1) : 1;
-      // pacote atrasado: o carro segue andando pela última velocidade
-      // por até 240ms em vez de congelar e depois pular
-      var extra = renderAt > next.at ? Math.min(renderAt - next.at, 240) / 1000 : 0;
+      // Pacote atrasado: o carro segue andando pela última velocidade
+      // em vez de congelar. A extrapolação desacelera aos poucos
+      // (teto ~0,9s de avanço) pra não fugir longe demais da verdade
+      // se a rede engasgar por segundos — mas nunca para de repente.
+      var extraRaw = renderAt > next.at ? (renderAt - next.at) / 1000 : 0;
+      var extra = 0.9 * (1 - Math.exp(-extraRaw / 0.9));
       var a = prev.msg, b = next.msg;
       if (render.cars.length !== app.roster.length) {
         render.cars = app.roster.map(function () { return {}; });
@@ -2463,41 +2520,65 @@
         while (dAng > Math.PI) dAng -= Math.PI * 2;
         while (dAng < -Math.PI) dAng += Math.PI * 2;
         var vx = span > 0 ? clamp((cb[0] - ca[0]) / (span / 1000), -47, 47) : 0;
-        out.x = clamp(lerp(ca[0], cb[0], t) + vx * extra, 5.5, TRACK_W - 5.5);
-        out.y = lerp(ca[1], cb[1], t) + cb[2] * extra;
+        var targetX = clamp(lerp(ca[0], cb[0], t) + vx * extra, 5.5, TRACK_W - 5.5);
+        var targetY = lerp(ca[1], cb[1], t) + cb[2] * extra;
+        // suavização: quando o pacote novo corrige a posição, o carro
+        // desliza até lá em vez de teleportar (pulo só se for enorme,
+        // ex.: voltou de segundo plano)
+        var fdt = dt || 0.016;
+        if (out._sx == null || Math.abs(targetX - out._sx) > 28 || Math.abs(targetY - out._sy) > 34) {
+          out._sx = targetX; out._sy = targetY;
+        } else {
+          out._sx += (targetX - out._sx) * Math.min(1, fdt * 20);
+          out._sy += (targetY - out._sy) * Math.min(1, fdt * 22);
+        }
+        out.x = out._sx;
+        out.y = out._sy;
         out.speed = cb[2];
         out.angle = ca[3] + dAng * t;
         out.flags = cb[4];
         out.place = cb[5];
       });
-      /* Previsão local do próprio carro: o toque vira curva na hora,
-         sem esperar a ida e volta até o anfitrião. Parte do último
-         estado recebido e projeta com o comando atual; quando o
-         estado novo chega, a projeção se corrige sozinha. */
+      /* Previsão local do próprio carro: o convidado simula o próprio
+         carro no aparelho dele, quadro a quadro, com o comando atual
+         — o toque vira curva na hora e o carro nunca congela esperando
+         pacote. Quando o estado do anfitrião chega fresco, a previsão
+         é puxada de leve pra posição verdadeira (batida, turbo e óleo
+         continuam valendo); se a rede engasgar, ela segue sozinha e
+         se corrige quando o pacote voltar. */
       var meR = render.cars[app.myIdx];
-      if (meR && !app.spectating && b.ph === 'race' && !(meR.flags & 1) && !(meR.flags & 8) && meR.speed > 3) {
+      if (meR && !app.spectating && b.ph === 'race' && !(meR.flags & 1) && !(meR.flags & 8)) {
         var latest = b.cars[app.myIdx];
         if (latest) {
+          var pdt = dt || 0.016;
           var steerIn = (app.input.right ? 1 : 0) - (app.input.left ? 1 : 0);
-          var horizonMs = clamp(performance.now() - next.at, 0, 200) + 70;
-          var prevMe = a.cars[app.myIdx];
-          var pvx = span > 0 && prevMe ? clamp((latest[0] - prevMe[0]) / (span / 1000), -47, 47) : 0;
-          var px = latest[0];
-          var latMax = 47 * clamp(latest[2] / 22, 0.25, 1);
-          var pSteps = Math.max(1, Math.round(horizonMs / 16));
-          for (var ps = 0; ps < pSteps; ps++) {
-            pvx += (steerIn * latMax - pvx) * Math.min(1, 0.016 * 10.5);
-            px += pvx * 0.016;
+          if (app.predX == null || Math.abs(meR.x - app.predX) > 28 || Math.abs(meR.y - app.predY) > 34) {
+            app.predX = meR.x; app.predY = meR.y; app.predVx = 0; app.predSpeed = meR.speed;
           }
-          px = clamp(px, 5.5, TRACK_W - 5.5);
-          if (app.predX == null || Math.abs(px - app.predX) > 16) app.predX = px;
-          else app.predX += (px - app.predX) * Math.min(1, (dt || 0.016) * 16);
+          // mesma física simplificada do anfitrião: lateral, freio, aceleração
+          var latMax = 47 * clamp(app.predSpeed / 22, 0.25, 1);
+          app.predVx += (steerIn * latMax - app.predVx) * Math.min(1, pdt * 10.5);
+          app.predX = clamp(app.predX + app.predVx * pdt, 5.5, TRACK_W - 5.5);
+          var maxSp = 49 + ((meR.flags & 4) ? 19 : 0);
+          if (app.input.brake) app.predSpeed = Math.max(11, app.predSpeed - 40 * pdt);
+          else if (app.predSpeed < maxSp) app.predSpeed = Math.min(maxSp, app.predSpeed + 19 * pdt);
+          else app.predSpeed = Math.max(maxSp, app.predSpeed - 7 * pdt);
+          app.predY += app.predSpeed * pdt;
+          // correção suave só com pacote fresco; pacote velho não
+          // arrasta o carro pra trás
+          if (performance.now() - next.at < 450) {
+            app.predX += (meR.x - app.predX) * Math.min(1, pdt * 2.5);
+            app.predY += (meR.y - app.predY) * Math.min(1, pdt * 4);
+            app.predSpeed += (meR.speed - app.predSpeed) * Math.min(1, pdt * 4);
+          }
           meR.x = app.predX;
+          meR.y = app.predY;
+          meR.speed = app.predSpeed;
           var targetAngle = steerIn * 0.34 * clamp(meR.speed / 22, 0, 1);
-          meR.angle += (targetAngle - meR.angle) * Math.min(1, (dt || 0.016) * 14);
+          meR.angle += (targetAngle - meR.angle) * Math.min(1, pdt * 14);
         }
       } else {
-        app.predX = null;
+        app.predX = null; app.predY = null; app.predSpeed = null; app.predVx = 0;
       }
       render.myIdx = app.spectating ? -1 : app.myIdx;
       return { cd: b.cd, ph: b.ph };
@@ -2560,17 +2641,27 @@
           app.phase = 'results';
           showResults(race.cars.map(function (c) { return [c.place, c.finished ? Math.round(c.finishTime * 10) / 10 : null]; }));
         }
-        // transmissão do estado pros convidados
+        // Transmissão do estado pros convidados: ~10x/s pelas 2 rotas
+        // mais rápidas (o convidado interpola e prevê localmente, então
+        // não precisa de mais). Uma vez por segundo — e sempre que
+        // alguém pede socorro — um pacote vai por TODAS as rotas, pra
+        // ninguém ficar sem estado por estar numa rota diferente.
         if (app.role === 'host' && app.mqtt) {
-          var interval = race.phase === 'results' ? 600 : 60;
+          var interval = race.phase === 'results' ? 600 : 95;
           if (nowMs - app.lastBroadcastAt >= interval) {
-            app.lastBroadcastAt = nowMs;
             var snap = snapshotRace(race);
             snap.from = app.me.id;
             if (race.phase === 'results') {
               snap.res = race.cars.map(function (c) { return [c.place, c.finished ? Math.round(c.finishTime * 10) / 10 : null]; });
             }
-            app.mqtt.publish(snap);
+            var fullSnap = race.phase === 'results' ||
+              Date.now() < app.snapBurstUntil ||
+              nowMs - app.lastFullSnapAt >= 1000;
+            if (fullSnap) app.lastFullSnapAt = nowMs;
+            var sentSnap = app.mqtt.publish(snap, !fullSnap);
+            // rota congestionada descartou: tenta de novo já já, com
+            // estado fresco, em vez de esperar o próximo ciclo
+            app.lastBroadcastAt = sentSnap ? nowMs : nowMs - interval + 35;
           }
         }
         updateCountdown(race.countT, race.phase);
