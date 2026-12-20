@@ -280,7 +280,7 @@
         <div class="wrap">
           <div class="checker" aria-hidden="true"></div>
           <h1 class="title">Corrida <span class="accent">2D</span></h1>
-          <p class="subtitle">Pra jogar com os amigos na chamada — <b>4 a 7 corredores</b>, vista de trás do carro, obstáculos e batidas. Leve, direto no navegador.</p>
+          <p class="subtitle">Pra jogar com os amigos na chamada — <b>4 a 7 corredores</b> numa pista de <b>4.200 m</b>, vista de trás do carro, obstáculos e batidas. Leve, direto no navegador.</p>
 
           <div class="card">
             <label class="label" for="input-name">Seu nome</label>
@@ -297,7 +297,7 @@
           <div class="card stack">
             <button id="btn-create" class="btn btn-primary">Criar sala</button>
             <div class="or">ou entre na sala de um amigo</div>
-            <input id="input-code" class="text-input code-input" type="text" maxlength="6" placeholder="CÓDIGO" autocomplete="off" autocapitalize="characters" />
+            <input id="input-code" class="text-input code-input" type="text" maxlength="9" placeholder="CÓDIGO" autocomplete="off" autocapitalize="characters" />
             <button id="btn-join" class="btn btn-cyan">Entrar na sala</button>
             <p id="home-error" class="error-msg hidden"></p>
           </div>
@@ -430,9 +430,19 @@
       };
     }
 
+    // primeiro índice com y >= alvo (obstáculos/turbos são ordenados por y)
+    function firstAfterY(arr, y) {
+      var lo = 0, hi = arr.length;
+      while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        if (arr[mid].y < y) lo = mid + 1; else hi = mid;
+      }
+      return lo;
+    }
+
     /* ---------------- constantes do jogo ---------------- */
     var TRACK_W = 100;            // largura da pista em unidades do mundo
-    var RACE_DIST = 2600;         // distância da corrida (metros)
+    var RACE_DIST = 4200;         // distância da corrida (metros) — pista longa, ~1min40 de corrida
     var CAR_W = 7, CAR_H = 13;
     var LANES = [14, 32, 50, 68, 86];
     var COLORS = [
@@ -481,13 +491,13 @@
       for (i = 0; i < parts.length; i++) { out.set(parts[i], off); off += parts[i].length; }
       return out;
     }
-    function MiniMqtt(topic, onMessage, onStatus) {
+    function MiniMqtt(url, topic, onMessage, onStatus) {
+      this.url = url;
       this.topic = topic;
       this.onMessage = onMessage;
       this.onStatus = onStatus;
       this.ws = null;
       this.buffer = new Uint8Array(0);
-      this.brokerIdx = 0;
       this.failures = 0;
       this.intentionalClose = false;
       this.connected = false;
@@ -497,17 +507,17 @@
     }
     MiniMqtt.prototype.connect = function () {
       var self = this;
+      if (this.ws && this.ws.readyState <= 1) return; // já conectando/conectado
       this.intentionalClose = false;
       this.onStatus(this.failures ? 'reconnecting' : 'connecting');
-      var url = BROKERS[this.brokerIdx % BROKERS.length];
       var ws;
-      try { ws = new WebSocket(url, 'mqtt'); }
-      catch (e) { this.scheduleReconnect(); return; }
+      try { ws = new WebSocket(this.url, 'mqtt'); }
+      catch (e) { this.failures++; this.scheduleReconnect(); return; }
       this.ws = ws;
       ws.binaryType = 'arraybuffer';
       var openTimeout = setTimeout(function () {
         if (!self.connected && self.ws === ws) { try { ws.close(); } catch (e) {} }
-      }, 7000);
+      }, 5000);
       ws.onopen = function () {
         var vh = concatBytes([
           mqttEncodeString('MQTT'),
@@ -537,9 +547,10 @@
     MiniMqtt.prototype.scheduleReconnect = function () {
       var self = this;
       if (this.intentionalClose) return;
-      if (this.failures >= 2) { this.brokerIdx++; this.failures = 0; }
+      // espera crescente com variação: não martela o broker nem trava a tela
+      var delay = Math.min(8000, 900 * Math.pow(2, Math.min(this.failures, 3))) + Math.random() * 500;
       clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = setTimeout(function () { self.connect(); }, 1600);
+      this.reconnectTimer = setTimeout(function () { self.connect(); }, delay);
     };
     MiniMqtt.prototype.drain = function (openTimeout) {
       for (;;) {
@@ -609,6 +620,81 @@
         this.ws = null;
       }
       this.connected = false;
+    };
+    /* Várias rotas ao mesmo tempo: conecta em todos os brokers em
+       paralelo (com leve atraso entre eles pra não pesar no celular),
+       publica em todos os que estiverem de pé e descarta duplicatas
+       pelo _mid. Anfitrião e convidados se encontram em qualquer
+       broker que os dois consigam alcançar — se um cair ou estiver
+       lento na rede de alguém, os outros seguram a sala sem travar. */
+    function MultiMqtt(topic, onMessage, onStatus) {
+      this.topic = topic;
+      this.onMessage = onMessage;
+      this.onStatus = onStatus;
+      this.clients = [];
+      this.connectedCount = 0;
+      this.connected = false;
+      this.everConnected = false;
+      this.closed = false;
+      this.seq = 0;
+      this.uid = Math.random().toString(36).slice(2, 10);
+      this.seen = {};
+      this.seenQueue = [];
+      var self = this;
+      BROKERS.forEach(function (url, i) {
+        var client = new MiniMqtt(url, topic,
+          function (msg) { self.receive(msg); },
+          function (st) { self.clientStatus(client, st); });
+        client._state = 'connecting';
+        client._startTimer = null;
+        self.clients.push(client);
+        client._startTimer = setTimeout(function () {
+          if (!self.closed) client.connect();
+        }, i * 180);
+      });
+    }
+    MultiMqtt.prototype.markSeen = function (mid) {
+      this.seen[mid] = 1;
+      this.seenQueue.push(mid);
+      if (this.seenQueue.length > 800) {
+        var old = this.seenQueue.splice(0, 200);
+        for (var i = 0; i < old.length; i++) delete this.seen[old[i]];
+      }
+    };
+    MultiMqtt.prototype.receive = function (msg) {
+      if (msg && msg._mid) {
+        if (this.seen[msg._mid]) return; // mesma mensagem por outra rota (ou eco próprio)
+        this.markSeen(msg._mid);
+      }
+      this.onMessage(msg);
+    };
+    MultiMqtt.prototype.clientStatus = function (client, st) {
+      client._state = st;
+      var count = 0;
+      this.clients.forEach(function (c) { if (c._state === 'connected') count++; });
+      this.connectedCount = count;
+      this.connected = count > 0;
+      if (count > 0) this.everConnected = true;
+      var status = this.closed ? 'closed'
+        : count > 0 ? 'connected'
+        : this.everConnected ? 'reconnecting' : 'connecting';
+      this.onStatus(status, count, st);
+    };
+    MultiMqtt.prototype.publish = function (obj) {
+      obj._mid = this.uid + ':' + (++this.seq);
+      this.markSeen(obj._mid); // o eco da própria mensagem é descartado
+      var sent = false;
+      this.clients.forEach(function (c) { if (c.publish(obj)) sent = true; });
+      return sent;
+    };
+    MultiMqtt.prototype.close = function () {
+      this.closed = true;
+      this.clients.forEach(function (c) {
+        clearTimeout(c._startTimer);
+        c.close();
+      });
+      this.connected = false;
+      this.connectedCount = 0;
     };
     function topicFor(code) { return 'corrida2d-pt-v1/' + code; }
 
@@ -719,12 +805,15 @@
       return {
         seed: seed, track: track, cars: cars,
         phase: 'count', countT: 3.6, time: 0, placesGiven: 0,
-        firstFinishAt: 0, events: []
+        firstFinishAt: 0, events: [], recentEvents: [], eventSeq: 0, snapSeq: 0
       };
     }
 
     function raceEvent(race, type, carIdx) {
-      race.events.push([type, carIdx]);
+      var ev = [type, carIdx, ++race.eventSeq, Date.now()];
+      race.events.push(ev);
+      race.recentEvents.push(ev);
+      if (race.recentEvents.length > 40) race.recentEvents.shift();
     }
 
     function spinCar(race, car, dur) {
@@ -743,17 +832,17 @@
         for (var li = 0; li < LANES.length; li++) {
           var lx = LANES[li], score = -Math.abs(lx - car.x) * 0.35 + Math.random() * 6;
           var obs = race.track.obstacles;
-          for (var oi = 0; oi < obs.length; oi++) {
+          for (var oi = firstAfterY(obs, car.y + 4); oi < obs.length; oi++) {
             var o = obs[oi];
             var dy = o.y - car.y;
-            if (dy < 4) continue;
             if (dy > 110) break;
             if (Math.abs(o.x - lx) < 11) score -= (115 - dy) * (o.type === 'cone' ? 0.55 : 1.1);
           }
-          for (var bi = 0; bi < race.track.pads.length; bi++) {
+          for (var bi = firstAfterY(race.track.pads, car.y + 4); bi < race.track.pads.length; bi++) {
             var pd = race.track.pads[bi];
             var pdy = pd.y - car.y;
-            if (pdy > 4 && pdy < 95 && Math.abs(pd.x - lx) < 9) score += 26; // mira na faixa de turbo
+            if (pdy >= 95) break;
+            if (Math.abs(pd.x - lx) < 9) score += 26; // mira na faixa de turbo
           }
           // evita ficar colado em outro carro
           for (var ci = 0; ci < race.cars.length; ci++) {
@@ -771,9 +860,8 @@
       // freia um pouco se tem barreira bem na frente e está desalinhado
       var brake = false;
       var obs2 = race.track.obstacles;
-      for (var i = 0; i < obs2.length; i++) {
+      for (var i = firstAfterY(obs2, car.y); i < obs2.length; i++) {
         var o2 = obs2[i], dy2 = o2.y - car.y;
-        if (dy2 < 0) continue;
         if (dy2 > 44) break;
         if (o2.type !== 'cone' && Math.abs(o2.x - car.x) < 8 && Math.abs(dx) > 7) brake = true;
       }
@@ -853,10 +941,9 @@
           // obstáculos
           if (car.hitCd <= 0) {
             var obs = race.track.obstacles;
-            for (j = 0; j < obs.length; j++) {
+            for (j = firstAfterY(obs, car.y - 12); j < obs.length; j++) {
               var o = obs[j];
               var dy = o.y - car.y;
-              if (dy < -12) continue;
               if (dy > 12) break;
               if (Math.abs(o.x - car.x) < (CAR_W + o.w) / 2 * 0.82 && Math.abs(dy) < (CAR_H + o.h) / 2 * 0.82) {
                 car.hitCd = 0.7;
@@ -877,10 +964,9 @@
           }
           // faixa de turbo: passou por cima, disparou
           var pads = race.track.pads;
-          for (j = 0; j < pads.length; j++) {
+          for (j = firstAfterY(pads, car.y - 12); j < pads.length; j++) {
             var pd2 = pads[j];
             var pdy2 = pd2.y - car.y;
-            if (pdy2 < -12) continue;
             if (pdy2 > 12) break;
             if (!car.takenPads[pd2.id] && Math.abs(pd2.x - car.x) < 6.6 && Math.abs(pdy2) < 8) {
               car.takenPads[pd2.id] = true;
@@ -952,8 +1038,10 @@
       return (car.spinT > 0 ? 1 : 0) | (car.turboT > 0 ? 4 : 0) | (car.finished ? 8 : 0);
     }
     function snapshotRace(race) {
+      var cutoff = Date.now() - 1600;
+      race.recentEvents = race.recentEvents.filter(function (ev) { return ev[3] > cutoff; });
       return {
-        t: 's', ph: race.phase, seed: race.seed,
+        t: 's', ph: race.phase, seed: race.seed, sq: ++race.snapSeq,
         cd: Math.round(race.countT * 10) / 10,
         tm: Math.round(race.time * 10) / 10,
         cars: race.cars.map(function (c) {
@@ -963,7 +1051,7 @@
             carFlags(c), c.place
           ];
         }),
-        ev: race.events
+        ev: race.recentEvents.map(function (ev) { return [ev[0], ev[1], ev[2]]; })
       };
     }
 
@@ -1003,6 +1091,12 @@
       c.arcTo(x, y + h, x, y, r);
       c.arcTo(x, y, x + w, y, r);
       c.closePath();
+    }
+
+    var CLOUDS = [];
+    for (var ci0 = 0; ci0 < 6; ci0++) {
+      var cr0 = mulberry32(ci0 * 331 + 7);
+      CLOUDS.push({ x: cr0(), y: 0.14 + cr0() * 0.4, r: 13 + cr0() * 17, speed: 4 + ci0 });
     }
 
     // estado visual atual (preenchido pelo anfitrião, convidado ou solo)
@@ -1071,12 +1165,11 @@
       ctx.beginPath(); ctx.arc(sunX, sunY, 21, 0, 7); ctx.fill();
       // nuvens (parallax lento)
       ctx.fillStyle = 'rgba(255,255,255,.85)';
-      for (var cl = 0; cl < 6; cl++) {
-        var crnd = mulberry32(cl * 331 + 7);
+      for (var cl = 0; cl < CLOUDS.length; cl++) {
         var cloudSpan = W + 320;
-        var cloudX = ((crnd() * cloudSpan + render.now * (4 + cl) - me.y * 0.35) % cloudSpan + cloudSpan) % cloudSpan - 160;
-        var cloudY = horizon * (0.14 + crnd() * 0.4);
-        var cloudR = 13 + crnd() * 17;
+        var cloudX = ((CLOUDS[cl].x * cloudSpan + render.now * CLOUDS[cl].speed - me.y * 0.35) % cloudSpan + cloudSpan) % cloudSpan - 160;
+        var cloudY = horizon * CLOUDS[cl].y;
+        var cloudR = CLOUDS[cl].r;
         ctx.beginPath();
         ctx.ellipse(cloudX, cloudY, cloudR * 1.9, cloudR * 0.62, 0, 0, 7);
         ctx.ellipse(cloudX - cloudR * 0.9, cloudY + 3, cloudR * 1.1, cloudR * 0.5, 0, 0, 7);
@@ -1134,14 +1227,16 @@
       [0, RACE_DIST].forEach(function (ly) {
         if (ly > me.y - 30 && ly < me.y + 280) ground.push({ kind: 'line', y: ly });
       });
-      render.track.pads.forEach(function (pd) {
-        if (pd.y > me.y - 24 && pd.y < me.y + 280) ground.push({ kind: 'pad', y: pd.y, o: pd });
-      });
-      render.track.obstacles.forEach(function (o) {
-        if (o.type === 'oleo' && o.y > me.y - 24 && o.y < me.y + 280) {
-          ground.push({ kind: 'oleo', y: o.y, o: o });
-        }
-      });
+      for (var gpi = firstAfterY(render.track.pads, me.y - 24); gpi < render.track.pads.length; gpi++) {
+        var gpd = render.track.pads[gpi];
+        if (gpd.y >= me.y + 280) break;
+        ground.push({ kind: 'pad', y: gpd.y, o: gpd });
+      }
+      for (var goi = firstAfterY(render.track.obstacles, me.y - 24); goi < render.track.obstacles.length; goi++) {
+        var gob = render.track.obstacles[goi];
+        if (gob.y >= me.y + 280) break;
+        if (gob.type === 'oleo') ground.push({ kind: 'oleo', y: gob.y, o: gob });
+      }
       ground.sort(function (a, b) { return b.y - a.y; });
       var pulse = 0.5 + Math.sin(render.now * 7) * 0.5;
       ground.forEach(function (g) {
@@ -1197,11 +1292,11 @@
       for (var dm = 500; dm < RACE_DIST; dm += 500) {
         if (dm > me.y - 20 && dm < me.y + 280) upright.push({ kind: 'dist', x: 109, y: dm, v: dm });
       }
-      render.track.obstacles.forEach(function (o) {
-        if (o.type !== 'oleo' && o.y > me.y - 14 && o.y < me.y + 280) {
-          upright.push({ kind: o.type, x: o.x, y: o.y, o: o });
-        }
-      });
+      for (var uoi = firstAfterY(render.track.obstacles, me.y - 14); uoi < render.track.obstacles.length; uoi++) {
+        var uob = render.track.obstacles[uoi];
+        if (uob.y >= me.y + 280) break;
+        if (uob.type !== 'oleo') upright.push({ kind: uob.type, x: uob.x, y: uob.y, o: uob });
+      }
       render.cars.forEach(function (car) {
         if (car.y > me.y - 5 && car.y < me.y + 280) upright.push({ kind: 'car', x: car.x, y: car.y, car: car });
       });
@@ -1495,6 +1590,14 @@
       guestTrack: null,
       guestSeed: null,
       input: { left: false, right: false, brake: false },
+      lastInputKey: '',
+      lastJoinAt: 0,
+      lastNeedAt: 0,
+      lastSnapSeq: -1,
+      seenEvents: {},
+      connRoutes: 0,
+      everConnected: false,
+      connWasDown: false,
       lastBroadcastAt: 0,
       lastLobbyAt: 0,
       timers: []
@@ -1557,8 +1660,13 @@
       $('lobby-code').textContent = app.code || '------';
       var players = app.lobby.players;
       var total = app.lobby.total;
-      $('lobby-count-label').textContent = 'Corredores (' + players.length + ' de ' + total + ' na sala)';
-      var html = '';
+      var searching = app.role === 'guest' && !app.joined;
+      $('lobby-count-label').textContent = searching
+        ? 'Procurando a sala…'
+        : 'Corredores (' + players.length + ' de ' + total + ' na sala)';
+      var html = searching
+        ? '<li class="slot empty"><span class="chip ghost"></span><span class="name">Chamando o anfitrião pelo código…</span></li>'
+        : '';
       players.forEach(function (p) {
         var badges = '';
         if (p.host) badges += '<span class="badge host">Anfitrião</span>';
@@ -1566,7 +1674,7 @@
         html += '<li class="slot"><span class="chip" style="background:' + COLORS[p.color].body + '"></span>' +
           '<span class="name">' + esc(p.name) + '</span>' + badges + '</li>';
       });
-      for (var i = players.length; i < total; i++) {
+      for (var i = searching ? total : players.length; i < total; i++) {
         html += '<li class="slot empty"><span class="chip ghost"></span><span class="name">' +
           (app.lobby.botsFill ? 'Bot completa a vaga' : 'Aguardando jogador…') + '</span></li>';
       }
@@ -1585,7 +1693,9 @@
       var dot = $('conn-dot'), txt = $('conn-text');
       if (app.connStatus === 'connected') {
         dot.className = 'dot on';
-        txt.textContent = app.role === 'guest' && !app.joined ? 'Conectado — entrando na sala…' : 'Conectado';
+        txt.textContent = app.role === 'guest' && !app.joined
+          ? 'Conectado — entrando na sala…'
+          : 'Conectado' + (app.connRoutes > 1 ? ' · ' + app.connRoutes + ' rotas ativas' : '');
       } else if (app.connStatus === 'closed') {
         dot.className = 'dot off'; txt.textContent = 'Desconectado';
       } else {
@@ -1615,15 +1725,29 @@
       app.timers = [];
     }
     function connectMqtt() {
-      app.mqtt = new MiniMqtt(topicFor(app.code), onMqttMessage, function (status) {
+      if (app.mqtt) { app.mqtt.close(); app.mqtt = null; }
+      app.connStatus = 'connecting';
+      app.connRoutes = 0;
+      app.everConnected = false;
+      app.connWasDown = false;
+      app.mqtt = new MultiMqtt(topicFor(app.code), onMqttMessage, function (status, routes, clientState) {
         app.connStatus = status;
-        if (app.phase === 'lobby') renderLobby();
+        app.connRoutes = routes || 0;
         if (status === 'connected') {
-          if (app.role === 'host') broadcastLobby();
-          if (app.role === 'guest') sendJoin();
+          if (app.connWasDown && (app.phase === 'race' || app.phase === 'count')) toast('Reconectado!', 1600);
+          app.connWasDown = false;
+          app.everConnected = true;
+          // rota nova de pé: reapresenta a sala/presença nela
+          if (clientState === 'connected') {
+            if (app.role === 'host') broadcastLobby();
+            if (app.role === 'guest') sendJoin();
+          }
+        } else if (app.everConnected && !app.connWasDown && (app.phase === 'race' || app.phase === 'count')) {
+          app.connWasDown = true;
+          toast('Conexão instável — tentando de novo…', 2200);
         }
+        if (app.phase === 'lobby') renderLobby();
       });
-      app.mqtt.connect();
     }
     function startTimers() {
       clearTimers();
@@ -1634,10 +1758,10 @@
           if (app.phase === 'lobby') {
             var before = app.lobby.players.length;
             app.lobby.players = app.lobby.players.filter(function (p) {
-              return p.host || now - (p.lastSeen || now) < 8000;
+              return p.host || now - (p.lastSeen || now) < 10000;
             });
             if (app.lobby.players.length !== before) renderLobby();
-            if (now - app.lastLobbyAt > 1000) { app.lastLobbyAt = now; broadcastLobby(); }
+            if (now - app.lastLobbyAt > 1200) { app.lastLobbyAt = now; broadcastLobby(); }
           }
           // jogador que parou de mandar comando vira piloto automático
           if (app.race && (app.phase === 'race' || app.phase === 'count')) {
@@ -1647,32 +1771,40 @@
           }
         }
         if (app.role === 'guest' && app.phase === 'lobby') {
-          sendJoin(); // presença + tentativa de entrada
-          if (!app.joined && now - app.joinStartedAt > 9000) {
+          // tentativa de entrada a cada 1s; já dentro, só presença espaçada
+          if (!app.joined || now - app.lastJoinAt > 2500) sendJoin();
+          if (!app.joined && now - app.joinStartedAt > 7000) {
             var err = $('lobby-error');
-            err.textContent = 'Ainda não achei essa sala. Confira o código e se o anfitrião está com o jogo aberto — continuo tentando.';
+            err.textContent = app.connStatus !== 'connected'
+              ? 'Sua conexão está lenta por aqui — continuo tentando pelas outras rotas. Se puder, aproxime do Wi-Fi.'
+              : 'Ainda não achei essa sala. Confira o código e se o anfitrião está com o jogo aberto — continuo tentando.';
             err.classList.remove('hidden');
           }
         }
       }, 1000));
       app.timers.push(setInterval(function () {
-        if (app.role === 'guest' && (app.phase === 'race' || app.phase === 'count') && !app.spectating) sendInput();
-      }, 180));
+        if (app.role === 'guest' && (app.phase === 'race' || app.phase === 'count') && !app.spectating) sendInput(true);
+      }, 250));
     }
     function sendJoin() {
-      if (app.mqtt) app.mqtt.publish({ t: 'join', id: app.me.id, n: app.me.name, c: app.me.color });
+      if (app.mqtt && app.mqtt.publish({ t: 'join', id: app.me.id, n: app.me.name, c: app.me.color })) {
+        app.lastJoinAt = Date.now();
+      }
     }
-    function sendInput() {
+    function sendInput(force) {
       if (!app.mqtt) return;
-      app.mqtt.publish({
-        t: 'in', id: app.me.id,
-        s: (app.input.right ? 1 : 0) - (app.input.left ? 1 : 0),
-        b: app.input.brake ? 1 : 0
-      });
+      var s = (app.input.right ? 1 : 0) - (app.input.left ? 1 : 0);
+      var b = app.input.brake ? 1 : 0;
+      var key = s + '/' + b;
+      if (!force && key === app.lastInputKey) return; // só manda quando muda (o timer mantém a presença)
+      app.lastInputKey = key;
+      app.mqtt.publish({ t: 'in', id: app.me.id, s: s, b: b });
     }
 
     function createRoom() {
+      if (app.phase !== 'menu') return; // toque duplo não abre duas salas/conexões
       audioInit();
+      requestWakeLock();
       app.me.name = myName();
       app.role = 'host';
       app.code = randomCode();
@@ -1689,8 +1821,10 @@
       startTimers();
     }
     function joinRoom() {
+      if (app.phase !== 'menu') return;
       audioInit();
-      var code = $('input-code').value.trim().toUpperCase();
+      requestWakeLock();
+      var code = $('input-code').value.toUpperCase().replace(/[^A-Z0-9]/g, '');
       var err = $('home-error');
       if (code.length !== 6) {
         err.textContent = 'Digite o código de 6 letras/números que o anfitrião te passou.';
@@ -1721,6 +1855,9 @@
       app.role = null; app.code = null; app.race = null; app.roster = null;
       app.phase = 'menu'; app.joined = false; app.spectating = false;
       app.guestSnaps = []; app.resultsShown = false;
+      app.lastSnapSeq = -1; app.seenEvents = {}; app.lastInputKey = '';
+      app.connRoutes = 0; app.everConnected = false; app.connWasDown = false;
+      releaseWakeLock();
       $('results').classList.remove('show');
       showScreen('home');
     }
@@ -1750,6 +1887,8 @@
       app.myIdx = roster.findIndex(function (r) { return r.id === app.me.id; });
       app.spectating = false;
       app.race = createRace(roster, seed);
+      app.seenEvents = {};
+      app.lastSnapSeq = -1;
       app.phase = 'count';
       app.resultsShown = false;
       app.countShown = null;
@@ -1765,7 +1904,9 @@
       toast('Prepare-se…', 1400);
     }
     function startSolo() {
+      if (app.phase !== 'menu') return;
       audioInit();
+      requestWakeLock();
       app.me.name = myName();
       app.role = 'solo';
       app.code = null;
@@ -1859,8 +2000,10 @@
         err.textContent = 'Essa sala já está cheia (máximo de ' + app.lobby.total + ' corredores).';
         err.classList.remove('hidden');
       } else if (msg.t === 'start') {
-        if (app.guestSeed === msg.seed && (app.phase === 'race' || app.phase === 'count')) return; // repetição
+        if (app.guestSeed === msg.seed && app.phase !== 'lobby' && app.phase !== 'menu') return; // repetição
         app.guestSeed = msg.seed;
+        app.lastSnapSeq = -1;
+        app.seenEvents = {};
         app.roster = msg.roster;
         app.myIdx = msg.roster.findIndex(function (r) { return r.id === app.me.id; });
         app.spectating = app.myIdx === -1;
@@ -1875,12 +2018,21 @@
         enterGameScreen();
         toast(app.spectating ? 'Assistindo — você corre na próxima' : 'Prepare-se…', 1800);
       } else if (msg.t === 's') {
-        if (!app.roster) {
-          if (app.mqtt) app.mqtt.publish({ t: 'need', id: app.me.id });
+        if (!app.roster || (msg.seed && app.guestSeed && msg.seed !== app.guestSeed)) {
+          // perdi a largada (ou é revanche): pede o estado da corrida atual
+          var nowNeed = Date.now();
+          if (app.mqtt && nowNeed - app.lastNeedAt > 1200) {
+            app.lastNeedAt = nowNeed;
+            app.mqtt.publish({ t: 'need', id: app.me.id });
+          }
           return;
         }
+        if (msg.sq != null) {
+          if (msg.sq <= app.lastSnapSeq) return; // chegou fora de ordem por outra rota
+          app.lastSnapSeq = msg.sq;
+        }
         app.guestSnaps.push({ at: performance.now(), msg: msg });
-        if (app.guestSnaps.length > 12) app.guestSnaps.shift();
+        if (app.guestSnaps.length > 16) app.guestSnaps.shift();
         if (msg.ev && msg.ev.length) handleEvents(msg.ev, msg);
         if (msg.ph === 'race' && app.phase === 'count') app.phase = 'race';
         if (msg.ph === 'results' && !app.resultsShown) {
@@ -1896,6 +2048,10 @@
     /* ---------- eventos (sons, avisos, tremida) ---------- */
     function handleEvents(events, stateMsg) {
       events.forEach(function (ev) {
+        if (ev[2] != null) {
+          if (app.seenEvents[ev[2]]) return; // evento repetido nos snapshots seguintes
+          app.seenEvents[ev[2]] = 1;
+        }
         var type = ev[0], idx = ev[1];
         var mine = idx === app.myIdx && !app.spectating;
         var car = render.cars[idx];
@@ -1959,8 +2115,9 @@
     window.addEventListener('keydown', function (e) {
       if (app.phase !== 'race' && app.phase !== 'count') return;
       if (KEYMAP[e.code]) {
-        app.input[KEYMAP[e.code]] = true;
         e.preventDefault();
+        if (e.repeat) return; // segurar a tecla não vira enxurrada de mensagens
+        app.input[KEYMAP[e.code]] = true;
         if (app.role === 'guest') sendInput();
       }
     });
@@ -2000,11 +2157,39 @@
     }
     window.addEventListener('pointerdown', function () { audioInit(); }, { once: true });
 
+    /* ---------- tela acesa e retorno do segundo plano ---------- */
+    var wakeLock = null;
+    function requestWakeLock() {
+      if (!navigator.wakeLock || wakeLock) return;
+      navigator.wakeLock.request('screen').then(function (w) {
+        wakeLock = w;
+        w.addEventListener('release', function () { wakeLock = null; });
+      }).catch(function () {});
+    }
+    function releaseWakeLock() {
+      if (wakeLock) { try { wakeLock.release(); } catch (e) {} wakeLock = null; }
+    }
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState !== 'visible') return;
+      if (app.phase !== 'menu') requestWakeLock();
+      // voltou pra tela: reapresenta presença/estado na hora, sem esperar o timer
+      if (app.role === 'host') broadcastLobby();
+      if (app.role === 'guest') {
+        if (app.phase === 'lobby') sendJoin();
+        else if (app.phase === 'race' || app.phase === 'count') sendInput(true);
+      }
+    });
+
     /* ---------- botões ---------- */
     $('btn-create').addEventListener('click', createRoom);
     $('btn-join').addEventListener('click', joinRoom);
     $('btn-solo').addEventListener('click', startSolo);
     $('input-code').addEventListener('keydown', function (e) { if (e.key === 'Enter') joinRoom(); });
+    $('input-code').addEventListener('input', function () {
+      // aceita colar o código com espaço/hífen e já deixa em maiúsculas
+      var clean = this.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+      if (this.value !== clean) this.value = clean;
+    });
     $('btn-leave-lobby').addEventListener('click', function () { leaveToHome(true); });
     $('btn-start').addEventListener('click', function () { audioInit(); startRaceAsHost(); });
     $('toggle-bots').addEventListener('click', function () {
@@ -2111,7 +2296,7 @@
     function syncRenderFromSnaps() {
       var snaps = app.guestSnaps;
       if (!snaps.length || !app.roster) return { cd: null, ph: app.phase };
-      var renderAt = performance.now() - 110;
+      var renderAt = performance.now() - 130;
       var prev = snaps[0], next = snaps[snaps.length - 1];
       for (var i = 0; i < snaps.length; i++) {
         if (snaps[i].at <= renderAt) prev = snaps[i];
@@ -2119,6 +2304,9 @@
       }
       var span = next.at - prev.at;
       var t = span > 0 ? clamp((renderAt - prev.at) / span, 0, 1) : 1;
+      // pacote atrasado: o carro segue andando pela última velocidade
+      // por até 240ms em vez de congelar e depois pular
+      var extra = renderAt > next.at ? Math.min(renderAt - next.at, 240) / 1000 : 0;
       var a = prev.msg, b = next.msg;
       render.cars = app.roster.map(function (r, idx) {
         var ca = a.cars[idx] || b.cars[idx], cb = b.cars[idx] || ca;
@@ -2126,9 +2314,11 @@
         var dAng = cb[3] - ca[3];
         while (dAng > Math.PI) dAng -= Math.PI * 2;
         while (dAng < -Math.PI) dAng += Math.PI * 2;
+        var vx = span > 0 ? clamp((cb[0] - ca[0]) / (span / 1000), -47, 47) : 0;
         return {
           idx: idx,
-          x: lerp(ca[0], cb[0], t), y: lerp(ca[1], cb[1], t),
+          x: clamp(lerp(ca[0], cb[0], t) + vx * extra, 5.5, TRACK_W - 5.5),
+          y: lerp(ca[1], cb[1], t) + cb[2] * extra,
           speed: cb[2], angle: ca[3] + dAng * t,
           flags: cb[4], place: cb[5],
           name: r.name, color: r.color
@@ -2166,7 +2356,6 @@
           steps++;
         }
         if (steps === 4) simAcc = 0;
-        app.pendingEvents = (app.pendingEvents || []).concat(allEvents);
         syncRenderFromRace();
         if (allEvents.length) handleEvents(allEvents);
         if (race.phase === 'race' && app.phase === 'count') app.phase = 'race';
@@ -2179,18 +2368,13 @@
           var interval = race.phase === 'results' ? 600 : 66;
           if (nowMs - app.lastBroadcastAt >= interval) {
             app.lastBroadcastAt = nowMs;
-            race.events = app.pendingEvents || [];
             var snap = snapshotRace(race);
             snap.from = app.me.id;
             if (race.phase === 'results') {
               snap.res = race.cars.map(function (c) { return [c.place, c.finished ? Math.round(c.finishTime * 10) / 10 : null]; });
             }
             app.mqtt.publish(snap);
-            app.pendingEvents = [];
-            race.events = [];
           }
-        } else {
-          app.pendingEvents = [];
         }
         updateCountdown(race.countT, race.phase);
         // fumaça ao frear forte / girar
